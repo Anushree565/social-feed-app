@@ -1,4 +1,3 @@
-
 require('dotenv').config();
 
 const mongoose = require('mongoose');
@@ -172,12 +171,14 @@ async function seed() {
     }
 
     // --------------------------------------
-    // Generate 50 demo posts
+    // Build the 50 demo posts
     // --------------------------------------
 
     const usernames = users.map(user => user.username);
 
     const postsToCreate = SAMPLE_TEXTS.map((text, index) => {
+      // Use the user's real stored username, since a pre-existing account
+      // matched by email may have a different username than DEMO_USERS.
       const author = users[index % users.length];
 
       const otherUsers = usernames.filter(
@@ -191,6 +192,8 @@ async function seed() {
         text: randomFrom(SAMPLE_COMMENTS),
       }));
 
+      const createdAt = new Date(Date.now() - index * 1000 * 60 * 37);
+
       return {
         author: author._id,
         authorUsername: author.username,
@@ -198,50 +201,45 @@ async function seed() {
         imageUrl: '',
         likes,
         comments,
-        createdAt: new Date(
-          Date.now() - index * 1000 * 60 * 37
-        ),
+        createdAt,
+        updatedAt: createdAt,
       };
     });
 
     // --------------------------------------
-    // Prevent duplicate demo posts
+    // Insert only the missing demo posts.
+    //
+    // CHANGED: replaces the find-then-insertMany check. Each post is now an
+    // atomic upsert keyed on (authorUsername, text):
+    //   - not found  -> inserted
+    //   - found      -> left completely untouched ($setOnInsert only runs on
+    //                   insert), so real likes/comments on it are preserved
+    // Running the seed twice, or two runs at once, cannot create duplicates.
     // --------------------------------------
 
-    const existingPosts = await Post.find({
-      authorUsername: { $in: usernames },
-      text: { $in: SAMPLE_TEXTS },
-    })
-      .select('authorUsername text')
-      .lean();
+    const operations = postsToCreate.map(post => ({
+      updateOne: {
+        filter: { authorUsername: post.authorUsername, text: post.text },
+        update: { $setOnInsert: post },
+        upsert: true,
+        // We supply createdAt/updatedAt ourselves, so stop Mongoose from also
+        // injecting its own timestamps (avoids a path conflict).
+        timestamps: false,
+      },
+    }));
 
-    const existingKeys = new Set(
-      existingPosts.map(post =>
-        `${post.authorUsername}::${post.text}`
-      )
-    );
+    const result = await Post.bulkWrite(operations, { ordered: false });
 
-    const newPosts = postsToCreate.filter(post => {
-      const key = `${post.authorUsername}::${post.text}`;
-
-      return !existingKeys.has(key);
-    });
-
-    // --------------------------------------
-    // Insert only missing posts
-    // --------------------------------------
-
-    if (newPosts.length > 0) {
-      await Post.insertMany(newPosts);
-    }
+    const inserted = result.upsertedCount;
+    const alreadyExisting = SAMPLE_TEXTS.length - inserted;
 
     console.log('--------------------------------');
     console.log('SOCIAL FEED SEED COMPLETED');
     console.log('--------------------------------');
     console.log(`Demo users: ${users.length}`);
     console.log(`Total demo posts configured: ${SAMPLE_TEXTS.length}`);
-    console.log(`New posts inserted: ${newPosts.length}`);
-    console.log(`Already existing posts: ${existingPosts.length}`);
+    console.log(`New posts inserted: ${inserted}`);
+    console.log(`Already existing posts (left untouched): ${alreadyExisting}`);
     console.log('--------------------------------');
     console.log('Demo login credentials:');
     console.log('Password: password123');
